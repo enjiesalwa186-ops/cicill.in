@@ -1,0 +1,1627 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  signInWithPopup,
+  GoogleAuthProvider,
+  onAuthStateChanged, 
+  signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  updateDoc,
+  collection, 
+  onSnapshot, 
+  addDoc, 
+  deleteDoc, 
+  query 
+} from 'firebase/firestore';
+
+// Safe retrieval of Firebase config from environment variables or mock fallback
+let firebaseConfig = null;
+if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+  try {
+    firebaseConfig = JSON.parse(__firebase_config);
+  } catch (e) {
+    console.error("Failed to parse firebase config", e);
+  }
+}
+
+// Fallback mock database configuration if Firebase is not active
+const useRealFirebase = !!firebaseConfig;
+let db = null;
+let auth = null;
+let appId = 'cicilin-default';
+
+if (useRealFirebase) {
+  try {
+    const app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+    appId = typeof __app_id !== 'undefined' ? __app_id : 'cicilin-default';
+  } catch (error) {
+    console.error("Firebase initialization failed:", error);
+  }
+}
+
+const INITIAL_DEBTS_MOCK = [
+  {
+    id: "mock-1",
+    name: "Shopee PayLater",
+    category: "PayLater",
+    totalAmount: 2400000,
+    remainingAmount: 1600000,
+    monthlyInstallment: 400000,
+    dueDate: 5, // Day of month
+    tenor: 6, // months
+    currentInstallment: 2,
+    notes: "Cicilan Handphone Baru",
+    status: "Unpaid"
+  },
+  {
+    id: "mock-2",
+    name: "Kredivo (Beli Laptop)",
+    category: "Cicilan",
+    totalAmount: 12000000,
+    remainingAmount: 9000000,
+    monthlyInstallment: 1000000,
+    dueDate: 15,
+    tenor: 12,
+    currentInstallment: 3,
+    notes: "Laptop kerja upgrade",
+    status: "Paid"
+  },
+  {
+    id: "mock-3",
+    name: "Kredit Honda Vario",
+    category: "Kredit Motor",
+    totalAmount: 22000000,
+    remainingAmount: 16500000,
+    monthlyInstallment: 1100000,
+    dueDate: 20,
+    tenor: 20,
+    currentInstallment: 5,
+    notes: "Kredit motor harian bensin irit",
+    status: "Unpaid"
+  },
+  {
+    id: "mock-4",
+    name: "Hutang ke Andi",
+    category: "Hutang Teman",
+    totalAmount: 500000,
+    remainingAmount: 200000,
+    monthlyInstallment: 100000,
+    dueDate: 28,
+    tenor: 5,
+    currentInstallment: 3,
+    notes: "Pinjaman darurat kondangan",
+    status: "Unpaid"
+  }
+];
+
+const CATEGORIES = {
+  "Cicilan": { icon: "💳", color: "bg-blue-50 text-blue-600 border-blue-200" },
+  "PayLater": { icon: "⚡", color: "bg-yellow-50 text-yellow-600 border-yellow-200" },
+  "Hutang Teman": { icon: "🤝", color: "bg-green-50 text-green-600 border-green-200" },
+  "Kredit Motor": { icon: "🛵", color: "bg-red-50 text-red-600 border-red-200" },
+  "Kartu Kredit": { icon: "🏦", color: "bg-purple-50 text-purple-600 border-purple-200" },
+  "Lainnya": { icon: "📦", color: "bg-gray-50 text-gray-600 border-gray-200" }
+};
+
+const formatIDR = (num) => {
+  if (num === undefined || num === null) return "Rp 0";
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0
+  }).format(num);
+};
+
+export default function App() {
+  const [currentPage, setCurrentPage] = useState('landing'); // landing, auth, dashboard, debts, add-debt, detail, reminders, insights, report, ai-chat, account, premium
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [debts, setDebts] = useState(INITIAL_DEBTS_MOCK);
+  const [selectedDebt, setSelectedDebt] = useState(null);
+  const [isPremium, setIsPremium] = useState(false);
+  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('Semua');
+  const [showPremiumModal, setShowPremiumModal] = useState(false);
+
+  // Form State for Add Debt
+  const [formData, setFormData] = useState({
+    name: '',
+    category: 'Cicilan',
+    totalAmount: '',
+    monthlyInstallment: '',
+    dueDate: '5',
+    tenor: '12',
+    notes: '',
+    status: 'Unpaid'
+  });
+
+  // Chatbot Assistant State
+  const [chatInput, setChatInput] = useState('');
+  const [chatMessages, setChatMessages] = useState([
+    { role: 'assistant', text: 'Halo! Saya asisten AI Cicil.in. Ada yang bisa saya bantu untuk merencanakan pelunasan hutangmu hari ini?' }
+  ]);
+  const [isChatLoading, setIsChatLoading] = useState(false);
+
+  useEffect(() => {
+    if (!useRealFirebase) {
+      setAuthLoading(false);
+      return;
+    }
+
+    const initAuthAndSync = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Auth initialization failed, reverting to mock mode", e);
+      }
+    };
+
+    initAuthAndSync();
+
+    const unsubscribe = onAuthStateChanged(auth, (authUser) => {
+      if (authUser) {
+        setUser({
+          uid: authUser.uid,
+          displayName: authUser.displayName || 'Sobat Cicil',
+          email: authUser.email || 'anonymous@cicil.in',
+          photoURL: authUser.photoURL || null
+        });
+      } else {
+        setUser(null);
+      }
+      setAuthLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!useRealFirebase || !user) {
+      return;
+    }
+
+    // Path structure rule 1: /artifacts/{appId}/users/{userId}/{collectionName}
+    const debtsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'user_debts');
+    
+    const unsubscribe = onSnapshot(debtsRef, (snapshot) => {
+      const dbDebts = [];
+      snapshot.forEach((doc) => {
+        dbDebts.push({ id: doc.id, ...doc.data() });
+      });
+      if (dbDebts.length > 0) {
+        setDebts(dbDebts);
+      }
+    }, (error) => {
+      console.error("Error loading user debts from Firestore:", error);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const handleAddDebtSubmit = async (e) => {
+    e.preventDefault();
+    const cleanTotal = parseInt(formData.totalAmount.replace(/\D/g, '')) || 0;
+    const cleanInstallment = parseInt(formData.monthlyInstallment.replace(/\D/g, '')) || 0;
+
+    const newDebt = {
+      name: formData.name,
+      category: formData.category,
+      totalAmount: cleanTotal,
+      remainingAmount: cleanTotal,
+      monthlyInstallment: cleanInstallment,
+      dueDate: parseInt(formData.dueDate),
+      tenor: parseInt(formData.tenor),
+      currentInstallment: 1,
+      notes: formData.notes,
+      status: 'Unpaid'
+    };
+
+    if (!isPremium && debts.length >= 5) {
+      setShowPremiumModal(true);
+      return;
+    }
+
+    if (useRealFirebase && user) {
+      try {
+        const debtsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'user_debts');
+        await addDoc(debtsRef, newDebt);
+      } catch (err) {
+        console.error("Error storing to Firestore:", err);
+      }
+    } else {
+      // Local state fallback
+      setDebts([...debts, { id: 'local-' + Date.now(), ...newDebt }]);
+    }
+
+    // Reset Form
+    setFormData({
+      name: '',
+      category: 'Cicilan',
+      totalAmount: '',
+      monthlyInstallment: '',
+      dueDate: '5',
+      tenor: '12',
+      notes: '',
+      status: 'Unpaid'
+    });
+    setCurrentPage('debts');
+  };
+
+  const handleUpdatePayment = async (debtId, amountPaid) => {
+    const matchedDebt = debts.find(d => d.id === debtId);
+    if (!matchedDebt) return;
+
+    const updatedRemaining = Math.max(0, matchedDebt.remainingAmount - amountPaid);
+    const updatedInstallment = matchedDebt.currentInstallment + 1;
+    const isFinished = updatedRemaining === 0;
+
+    if (useRealFirebase && user) {
+      try {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'user_debts', debtId);
+        await updateDoc(docRef, {
+          remainingAmount: updatedRemaining,
+          currentInstallment: updatedInstallment,
+          status: isFinished ? 'Paid' : 'Unpaid'
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    } else {
+      setDebts(debts.map(d => d.id === debtId ? {
+        ...d,
+        remainingAmount: updatedRemaining,
+        currentInstallment: updatedInstallment,
+        status: isFinished ? 'Paid' : 'Unpaid'
+      } : d));
+    }
+  };
+
+  const handleDeleteDebt = async (debtId) => {
+    if (useRealFirebase && user) {
+      try {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'user_debts', debtId);
+        await deleteDoc(docRef);
+      } catch (e) {
+        console.error(e);
+      }
+    } else {
+      setDebts(debts.filter(d => d.id !== debtId));
+    }
+    setCurrentPage('debts');
+  };
+
+  const handleGoogleLogin = async () => {
+    if (!useRealFirebase) {
+      // Mock log-in
+      setUser({
+        uid: 'mock-google-uid',
+        displayName: 'Rizky Pratama',
+        email: 'rizky@gmail.com',
+        photoURL: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150'
+      });
+      setCurrentPage('dashboard');
+      return;
+    }
+
+    try {
+      const provider = new GoogleAuthProvider();
+      const result = await signInWithPopup(auth, provider);
+      if (result.user) {
+        setUser({
+          uid: result.user.uid,
+          displayName: result.user.displayName,
+          email: result.user.email,
+          photoURL: result.user.photoURL
+        });
+        setCurrentPage('dashboard');
+      }
+    } catch (e) {
+      console.error("Google Auth failed", e);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (useRealFirebase) {
+      await signOut(auth);
+    }
+    setUser(null);
+    setCurrentPage('landing');
+  };
+
+  const handleAskAI = async () => {
+    if (!chatInput.trim()) return;
+    const userMessageText = chatInput;
+    setChatMessages(prev => [...prev, { role: 'user', text: userMessageText }]);
+    setChatInput('');
+    setIsChatLoading(true);
+
+    // Prepare context summarizing user's debts
+    const debtSummary = debts.map(d => `${d.name} (${d.category}): Sisa ${formatIDR(d.remainingAmount)} dari total ${formatIDR(d.totalAmount)}, cicilan ${formatIDR(d.monthlyInstallment)}/bulan, jatuh tempo tanggal ${d.dueDate}`).join('\n');
+
+    const promptText = `
+      Anda adalah "Cicil.in AI", asisten perencanaan finansial dan pelunasan hutang terpercaya di Indonesia.
+      Berikut adalah status hutang/cicilan user saat ini:
+      ${debtSummary}
+
+      Berikan rekomendasi praktis, taktis, dan ramah tentang pertanyaan atau keluhan berikut:
+      "${userMessageText}"
+
+      Aturan:
+      - Berbahasa Indonesia yang sopan, solutif, dan optimis ala milenial/Gen Z.
+      - Berikan tips praktis menggunakan metode Snowball (prioritaskan hutang kecil) atau Avalanche (prioritaskan bunga tinggi/penting).
+      - Jawab dengan ringkas (maksimum 2 paragraf).
+    `;
+
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: promptText }] }],
+          systemInstruction: {
+            parts: [{ text: "Anda adalah asisten AI dari Cicil.in yang ramah dan ahli dalam mengelola utang pribadi di Indonesia." }]
+          }
+        })
+      });
+
+      const result = await response.json();
+      const aiResponseText = result.candidates?.[0]?.content?.parts?.[0]?.text || "Maaf, sistem AI sedang sibuk. Prioritaskan melunasi cicilan dengan bunga paling tinggi dan jatuh tempo terdekat terlebih dahulu!";
+      
+      setChatMessages(prev => [...prev, { role: 'assistant', text: aiResponseText }]);
+    } catch (err) {
+      console.error("AI Error:", err);
+      setChatMessages(prev => [...prev, { role: 'assistant', text: "Mohon maaf, koneksi asisten AI sedang terhambat. Tips instan: Pastikan cicilan konsumtif bulananmu tidak melebihi 30% dari total pendapatan bulanan!" }]);
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
+
+  // Financial computations
+  const totalDebtActive = debts.reduce((sum, d) => sum + d.remainingAmount, 0);
+  const totalDebtInitial = debts.reduce((sum, d) => sum + d.totalAmount, 0);
+  const totalMonthlyInstallment = debts.reduce((sum, d) => sum + d.monthlyInstallment, 0);
+  const paidAmount = totalDebtInitial - totalDebtActive;
+  const payoffProgressPercent = totalDebtInitial > 0 ? Math.round((paidAmount / totalDebtInitial) * 100) : 100;
+
+  // Let's assume a dummy monthly income of Rp 10.000.000 for financial health calculation
+  const monthlyIncome = 10000000;
+  const debtRatio = Math.round((totalMonthlyInstallment / monthlyIncome) * 100);
+  
+  // Calculate health score: start from 100, deduct points based on debt ratio
+  let healthScore = 100 - Math.min(50, Math.round(debtRatio * 0.8));
+  if (debts.length > 5) healthScore -= 10;
+  healthScore = Math.max(10, healthScore);
+
+  let healthStatus = "Sangat Sehat";
+  let healthColor = "text-green-600 bg-green-50";
+  if (debtRatio > 35 && debtRatio <= 50) {
+    healthStatus = "Waspada / Riskan";
+    healthColor = "text-yellow-600 bg-yellow-50";
+  } else if (debtRatio > 50) {
+    healthStatus = "Bahaya / Over-budget";
+    healthColor = "text-red-600 bg-red-50";
+  }
+
+  // Filter & Search Debts
+  const filteredDebts = debts.filter(d => {
+    const matchesSearch = d.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+                          d.notes.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesCategory = selectedCategory === 'Semua' || d.category === selectedCategory;
+    return matchesSearch && matchesCategory;
+  });
+
+  return (
+    <div className={`min-h-screen font-sans bg-slate-50 text-slate-900 flex flex-col transition-colors duration-300 ${isDarkMode ? 'dark bg-slate-900 text-white' : ''}`}>
+      
+      {}
+      {/* TOP HEADER */}
+      <header className="sticky top-0 z-40 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 py-3 px-4 md:px-8 flex items-center justify-between">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={() => setCurrentPage('landing')}>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#6C4DFF] to-[#7B61FF] flex items-center justify-center shadow-lg shadow-indigo-200 dark:shadow-none">
+            <span className="text-white font-bold text-xl">C.i</span>
+          </div>
+          <div>
+            <h1 className="font-bold text-lg leading-tight bg-gradient-to-r from-[#6C4DFF] to-[#7B61FF] bg-clip-text text-transparent">Cicil.in</h1>
+            <p className="text-[10px] text-slate-400 font-medium tracking-wide">KELOLA HUTANG TENANG</p>
+          </div>
+        </div>
+
+        {/* Global Action Tools */}
+        <div className="flex items-center gap-3">
+          <button 
+            onClick={() => setIsDarkMode(!isDarkMode)}
+            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition"
+            title="Ubah Tema"
+          >
+            {isDarkMode ? '☀️' : '🌙'}
+          </button>
+
+          {user && (
+            <div className="hidden md:flex items-center gap-2 bg-slate-50 dark:bg-slate-800 p-1.5 pr-4 rounded-xl border border-slate-100 dark:border-slate-700">
+              {user.photoURL ? (
+                <img src={user.photoURL} alt="Avatar" className="w-8 h-8 rounded-lg object-cover" />
+              ) : (
+                <div className="w-8 h-8 rounded-lg bg-indigo-500 text-white flex items-center justify-center font-bold text-sm">
+                  {user.displayName.substring(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="text-left">
+                <p className="text-xs font-semibold leading-tight">{user.displayName}</p>
+                <p className="text-[10px] text-slate-400">{isPremium ? '💎 Premium User' : 'Free Tier'}</p>
+              </div>
+            </div>
+          )}
+
+          {!user && currentPage !== 'auth' && (
+            <button 
+              onClick={() => setCurrentPage('auth')} 
+              className="px-4 py-2 bg-gradient-to-r from-[#6C4DFF] to-[#7B61FF] text-white rounded-xl text-sm font-semibold hover:opacity-90 transition shadow-md shadow-indigo-100"
+            >
+              Masuk
+            </button>
+          )}
+
+          {user && (
+            <button 
+              onClick={handleLogout}
+              className="hidden md:block px-3 py-1.5 border border-red-200 text-red-500 rounded-xl text-xs font-semibold hover:bg-red-50 transition"
+            >
+              Keluar
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* MAIN CONTAINER LAYOUT */}
+      <div className="flex-1 flex flex-col md:flex-row">
+        
+        {}
+        {/* SIDEBAR FOR DESKTOP (Only shown when not on Landing page and authenticated) */}
+        {user && currentPage !== 'landing' && (
+          <aside className="hidden md:flex flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-100 dark:border-slate-800 p-6 gap-2">
+            <div className="text-xs font-bold text-slate-400 tracking-wider mb-2">MENU UTAMA</div>
+            
+            <button 
+              onClick={() => setCurrentPage('dashboard')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'dashboard' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              📊 Ringkasan Finansial
+            </button>
+            
+            <button 
+              onClick={() => setCurrentPage('debts')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'debts' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              💸 Daftar Hutang ({debts.length})
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('reminders')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'reminders' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              🔔 Pengingat Tagihan
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('insights')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'insights' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              💡 Analisis & Rekomendasi
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('report')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'report' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              📋 Laporan Bulanan
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('ai-chat')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'ai-chat' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40 border border-indigo-100' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              ✨ Tanya AI Asisten
+            </button>
+
+            <div className="border-t border-slate-100 dark:border-slate-800 my-4"></div>
+
+            <div import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  signInWithPopup,
+  GoogleAuthProvider,
+  onAuthStateChanged, 
+  signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  updateDoc,
+  collection, 
+  onSnapshot, 
+  addDoc, 
+  deleteDoc, 
+  query 
+} from 'firebase/firestore';
+
+// Safe retrieval of Firebase config from environment variables or mock fallback
+let firebaseConfig = null;
+if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+  try {
+    firebaseConfig = JSON.parse(__firebase_config);
+  } catch (e) {
+    console.error("Failed to parse firebase config", e);
+  }
+}
+
+// Fallback mock database configuration if Firebase is not active
+const useRealFirebase = !!firebaseConfig;
+let db = null;
+let auth = null;
+let appId = 'cicilin-default';
+
+if (useRealFirebase) {
+  try {
+    const app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+    appId = typeof __app_id !== 'undefined' ? __app_id : 'cicilin-default';
+  } catch (error) {
+    console.error("Firebase initialization failed:", error);
+  }
+}
+
+const INITIAL_DEBTS_MOCK = [
+  {
+    id: "mock-1",
+    name: "Shopee PayLater",
+    category: "PayLater",
+    totalAmount: 2400000,
+    remainingAmount: 1600000,
+    monthlyInstallment: 400000,
+    dueDate: 5, // Day of month
+    tenor: 6, // months
+    currentInstallment: 2,
+    notes: "Cicilan Handphone Baru",
+    status: "Unpaid"
+  },
+  {
+    id: "mock-2",
+    name: "Kredivo (Beli Laptop)",
+    category: "Cicilan",
+    totalAmount: 12000000,
+    remainingAmount: 9000000,
+    monthlyInstallment: 1000000,
+    dueDate: 15,
+    tenor: 12,
+    currentInstallment: 3,
+    notes: "Laptop kerja upgrade",
+    status: "Paid"
+  },
+  {
+    id: "mock-3",
+    name: "Kredit Honda Vario",
+    category: "Kredit Motor",
+    totalAmount: 22000000,
+    remainingAmount: 16500000,
+    monthlyInstallment: 1100000,
+    dueDate: 20,
+    tenor: 20,
+    currentInstallment: 5,
+    notes: "Kredit motor harian bensin irit",
+    status: "Unpaid"
+  },
+  {
+    id: "mock-4",
+    name: "Hutang ke Andi",
+    category: "Hutang Teman",
+    totalAmount: 500000,
+    remainingAmount: 200000,
+    monthlyInstallment: 100000,
+    dueDate: 28,
+    tenor: 5,
+    currentInstallment: 3,
+    notes: "Pinjaman darurat kondangan",
+    status: "Unpaid"
+  }
+];
+
+const CATEGORIES = {
+  "Cicilan": { icon: "💳", color: "bg-blue-50 text-blue-600 border-blue-200" },
+  "PayLater": { icon: "⚡", color: "bg-yellow-50 text-yellow-600 border-yellow-200" },
+  "Hutang Teman": { icon: "🤝", color: "bg-green-50 text-green-600 border-green-200" },
+  "Kredit Motor": { icon: "🛵", color: "bg-red-50 text-red-600 border-red-200" },
+  "Kartu Kredit": { icon: "🏦", color: "bg-purple-50 text-purple-600 border-purple-200" },
+  "Lainnya": { icon: "📦", color: "bg-gray-50 text-gray-600 border-gray-200" }
+};
+
+const formatIDR = (num) => {
+  if (num === undefined || num === null) return "Rp 0";
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0
+  }).format(num);
+};
+
+export default function App() {
+  const [currentPage, setCurrentPage] = useState('landing'); // landing, auth, dashboard, debts, add-debt, detail, reminders, insights, report, ai-chat, account, premium
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [debts, setDebts] = useState(INITIAL_DEBTS_MOCK);
+  const [selectedDebt, setSelectedDebt] = useState(null);
+  const [isPremium, setIsPremium] = useState(false);
+  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('Semua');
+  const [showPremiumModal, setShowPremiumModal] = useState(false);
+
+  // Form State for Add Debt
+  const [formData, setFormData] = useState({
+    name: '',
+    category: 'Cicilan',
+    totalAmount: '',
+    monthlyInstallment: '',
+    dueDate: '5',
+    tenor: '12',
+    notes: '',
+    status: 'Unpaid'
+  });
+
+  // Chatbot Assistant State
+  const [chatInput, setChatInput] = useState('');
+  const [chatMessages, setChatMessages] = useState([
+    { role: 'assistant', text: 'Halo! Saya asisten AI Cicil.in. Ada yang bisa saya bantu untuk merencanakan pelunasan hutangmu hari ini?' }
+  ]);
+  const [isChatLoading, setIsChatLoading] = useState(false);
+
+  useEffect(() => {
+    if (!useRealFirebase) {
+      setAuthLoading(false);
+      return;
+    }
+
+    const initAuthAndSync = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Auth initialization failed, reverting to mock mode", e);
+      }
+    };
+
+    initAuthAndSync();
+
+    const unsubscribe = onAuthStateChanged(auth, (authUser) => {
+      if (authUser) {
+        setUser({
+          uid: authUser.uid,
+          displayName: authUser.displayName || 'Sobat Cicil',
+          email: authUser.email || 'anonymous@cicil.in',
+          photoURL: authUser.photoURL || null
+        });
+      } else {
+        setUser(null);
+      }
+      setAuthLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!useRealFirebase || !user) {
+      return;
+    }
+
+    // Path structure rule 1: /artifacts/{appId}/users/{userId}/{collectionName}
+    const debtsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'user_debts');
+    
+    const unsubscribe = onSnapshot(debtsRef, (snapshot) => {
+      const dbDebts = [];
+      snapshot.forEach((doc) => {
+        dbDebts.push({ id: doc.id, ...doc.data() });
+      });
+      if (dbDebts.length > 0) {
+        setDebts(dbDebts);
+      }
+    }, (error) => {
+      console.error("Error loading user debts from Firestore:", error);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const handleAddDebtSubmit = async (e) => {
+    e.preventDefault();
+    const cleanTotal = parseInt(formData.totalAmount.replace(/\D/g, '')) || 0;
+    const cleanInstallment = parseInt(formData.monthlyInstallment.replace(/\D/g, '')) || 0;
+
+    const newDebt = {
+      name: formData.name,
+      category: formData.category,
+      totalAmount: cleanTotal,
+      remainingAmount: cleanTotal,
+      monthlyInstallment: cleanInstallment,
+      dueDate: parseInt(formData.dueDate),
+      tenor: parseInt(formData.tenor),
+      currentInstallment: 1,
+      notes: formData.notes,
+      status: 'Unpaid'
+    };
+
+    if (!isPremium && debts.length >= 5) {
+      setShowPremiumModal(true);
+      return;
+    }
+
+    if (useRealFirebase && user) {
+      try {
+        const debtsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'user_debts');
+        await addDoc(debtsRef, newDebt);
+      } catch (err) {
+        console.error("Error storing to Firestore:", err);
+      }
+    } else {
+      // Local state fallback
+      setDebts([...debts, { id: 'local-' + Date.now(), ...newDebt }]);
+    }
+
+    // Reset Form
+    setFormData({
+      name: '',
+      category: 'Cicilan',
+      totalAmount: '',
+      monthlyInstallment: '',
+      dueDate: '5',
+      tenor: '12',
+      notes: '',
+      status: 'Unpaid'
+    });
+    setCurrentPage('debts');
+  };
+
+  const handleUpdatePayment = async (debtId, amountPaid) => {
+    const matchedDebt = debts.find(d => d.id === debtId);
+    if (!matchedDebt) return;
+
+    const updatedRemaining = Math.max(0, matchedDebt.remainingAmount - amountPaid);
+    const updatedInstallment = matchedDebt.currentInstallment + 1;
+    const isFinished = updatedRemaining === 0;
+
+    if (useRealFirebase && user) {
+      try {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'user_debts', debtId);
+        await updateDoc(docRef, {
+          remainingAmount: updatedRemaining,
+          currentInstallment: updatedInstallment,
+          status: isFinished ? 'Paid' : 'Unpaid'
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    } else {
+      setDebts(debts.map(d => d.id === debtId ? {
+        ...d,
+        remainingAmount: updatedRemaining,
+        currentInstallment: updatedInstallment,
+        status: isFinished ? 'Paid' : 'Unpaid'
+      } : d));
+    }
+  };
+
+  const handleDeleteDebt = async (debtId) => {
+    if (useRealFirebase && user) {
+      try {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'user_debts', debtId);
+        await deleteDoc(docRef);
+      } catch (e) {
+        console.error(e);
+      }
+    } else {
+      setDebts(debts.filter(d => d.id !== debtId));
+    }
+    setCurrentPage('debts');
+  };
+
+  const handleGoogleLogin = async () => {
+    if (!useRealFirebase) {
+      // Mock log-in
+      setUser({
+        uid: 'mock-google-uid',
+        displayName: 'Rizky Pratama',
+        email: 'rizky@gmail.com',
+        photoURL: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150'
+      });
+      setCurrentPage('dashboard');
+      return;
+    }
+
+    try {
+      const provider = new GoogleAuthProvider();
+      const result = await signInWithPopup(auth, provider);
+      if (result.user) {
+        setUser({
+          uid: result.user.uid,
+          displayName: result.user.displayName,
+          email: result.user.email,
+          photoURL: result.user.photoURL
+        });
+        setCurrentPage('dashboard');
+      }
+    } catch (e) {
+      console.error("Google Auth failed", e);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (useRealFirebase) {
+      await signOut(auth);
+    }
+    setUser(null);
+    setCurrentPage('landing');
+  };
+
+  const handleAskAI = async () => {
+    if (!chatInput.trim()) return;
+    const userMessageText = chatInput;
+    setChatMessages(prev => [...prev, { role: 'user', text: userMessageText }]);
+    setChatInput('');
+    setIsChatLoading(true);
+
+    // Prepare context summarizing user's debts
+    const debtSummary = debts.map(d => `${d.name} (${d.category}): Sisa ${formatIDR(d.remainingAmount)} dari total ${formatIDR(d.totalAmount)}, cicilan ${formatIDR(d.monthlyInstallment)}/bulan, jatuh tempo tanggal ${d.dueDate}`).join('\n');
+
+    const promptText = `
+      Anda adalah "Cicil.in AI", asisten perencanaan finansial dan pelunasan hutang terpercaya di Indonesia.
+      Berikut adalah status hutang/cicilan user saat ini:
+      ${debtSummary}
+
+      Berikan rekomendasi praktis, taktis, dan ramah tentang pertanyaan atau keluhan berikut:
+      "${userMessageText}"
+
+      Aturan:
+      - Berbahasa Indonesia yang sopan, solutif, dan optimis ala milenial/Gen Z.
+      - Berikan tips praktis menggunakan metode Snowball (prioritaskan hutang kecil) atau Avalanche (prioritaskan bunga tinggi/penting).
+      - Jawab dengan ringkas (maksimum 2 paragraf).
+    `;
+
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: promptText }] }],
+          systemInstruction: {
+            parts: [{ text: "Anda adalah asisten AI dari Cicil.in yang ramah dan ahli dalam mengelola utang pribadi di Indonesia." }]
+          }
+        })
+      });
+
+      const result = await response.json();
+      const aiResponseText = result.candidates?.[0]?.content?.parts?.[0]?.text || "Maaf, sistem AI sedang sibuk. Prioritaskan melunasi cicilan dengan bunga paling tinggi dan jatuh tempo terdekat terlebih dahulu!";
+      
+      setChatMessages(prev => [...prev, { role: 'assistant', text: aiResponseText }]);
+    } catch (err) {
+      console.error("AI Error:", err);
+      setChatMessages(prev => [...prev, { role: 'assistant', text: "Mohon maaf, koneksi asisten AI sedang terhambat. Tips instan: Pastikan cicilan konsumtif bulananmu tidak melebihi 30% dari total pendapatan bulanan!" }]);
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
+
+  // Financial computations
+  const totalDebtActive = debts.reduce((sum, d) => sum + d.remainingAmount, 0);
+  const totalDebtInitial = debts.reduce((sum, d) => sum + d.totalAmount, 0);
+  const totalMonthlyInstallment = debts.reduce((sum, d) => sum + d.monthlyInstallment, 0);
+  const paidAmount = totalDebtInitial - totalDebtActive;
+  const payoffProgressPercent = totalDebtInitial > 0 ? Math.round((paidAmount / totalDebtInitial) * 100) : 100;
+
+  // Let's assume a dummy monthly income of Rp 10.000.000 for financial health calculation
+  const monthlyIncome = 10000000;
+  const debtRatio = Math.round((totalMonthlyInstallment / monthlyIncome) * 100);
+  
+  // Calculate health score: start from 100, deduct points based on debt ratio
+  let healthScore = 100 - Math.min(50, Math.round(debtRatio * 0.8));
+  if (debts.length > 5) healthScore -= 10;
+  healthScore = Math.max(10, healthScore);
+
+  let healthStatus = "Sangat Sehat";
+  let healthColor = "text-green-600 bg-green-50";
+  if (debtRatio > 35 && debtRatio <= 50) {
+    healthStatus = "Waspada / Riskan";
+    healthColor = "text-yellow-600 bg-yellow-50";
+  } else if (debtRatio > 50) {
+    healthStatus = "Bahaya / Over-budget";
+    healthColor = "text-red-600 bg-red-50";
+  }
+
+  // Filter & Search Debts
+  const filteredDebts = debts.filter(d => {
+    const matchesSearch = d.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+                          d.notes.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesCategory = selectedCategory === 'Semua' || d.category === selectedCategory;
+    return matchesSearch && matchesCategory;
+  });
+
+  return (
+    <div className={`min-h-screen font-sans bg-slate-50 text-slate-900 flex flex-col transition-colors duration-300 ${isDarkMode ? 'dark bg-slate-900 text-white' : ''}`}>
+      
+      {}
+      {/* TOP HEADER */}
+      <header className="sticky top-0 z-40 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 py-3 px-4 md:px-8 flex items-center justify-between">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={() => setCurrentPage('landing')}>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#6C4DFF] to-[#7B61FF] flex items-center justify-center shadow-lg shadow-indigo-200 dark:shadow-none">
+            <span className="text-white font-bold text-xl">C.i</span>
+          </div>
+          <div>
+            <h1 className="font-bold text-lg leading-tight bg-gradient-to-r from-[#6C4DFF] to-[#7B61FF] bg-clip-text text-transparent">Cicil.in</h1>
+            <p className="text-[10px] text-slate-400 font-medium tracking-wide">KELOLA HUTANG TENANG</p>
+          </div>
+        </div>
+
+        {/* Global Action Tools */}
+        <div className="flex items-center gap-3">
+          <button 
+            onClick={() => setIsDarkMode(!isDarkMode)}
+            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition"
+            title="Ubah Tema"
+          >
+            {isDarkMode ? '☀️' : '🌙'}
+          </button>
+
+          {user && (
+            <div className="hidden md:flex items-center gap-2 bg-slate-50 dark:bg-slate-800 p-1.5 pr-4 rounded-xl border border-slate-100 dark:border-slate-700">
+              {user.photoURL ? (
+                <img src={user.photoURL} alt="Avatar" className="w-8 h-8 rounded-lg object-cover" />
+              ) : (
+                <div className="w-8 h-8 rounded-lg bg-indigo-500 text-white flex items-center justify-center font-bold text-sm">
+                  {user.displayName.substring(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="text-left">
+                <p className="text-xs font-semibold leading-tight">{user.displayName}</p>
+                <p className="text-[10px] text-slate-400">{isPremium ? '💎 Premium User' : 'Free Tier'}</p>
+              </div>
+            </div>
+          )}
+
+          {!user && currentPage !== 'auth' && (
+            <button 
+              onClick={() => setCurrentPage('auth')} 
+              className="px-4 py-2 bg-gradient-to-r from-[#6C4DFF] to-[#7B61FF] text-white rounded-xl text-sm font-semibold hover:opacity-90 transition shadow-md shadow-indigo-100"
+            >
+              Masuk
+            </button>
+          )}
+
+          {user && (
+            <button 
+              onClick={handleLogout}
+              className="hidden md:block px-3 py-1.5 border border-red-200 text-red-500 rounded-xl text-xs font-semibold hover:bg-red-50 transition"
+            >
+              Keluar
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* MAIN CONTAINER LAYOUT */}
+      <div className="flex-1 flex flex-col md:flex-row">
+        
+        {}
+        {/* SIDEBAR FOR DESKTOP (Only shown when not on Landing page and authenticated) */}
+        {user && currentPage !== 'landing' && (
+          <aside className="hidden md:flex flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-100 dark:border-slate-800 p-6 gap-2">
+            <div className="text-xs font-bold text-slate-400 tracking-wider mb-2">MENU UTAMA</div>
+            
+            <button 
+              onClick={() => setCurrentPage('dashboard')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'dashboard' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              📊 Ringkasan Finansial
+            </button>
+            
+            <button 
+              onClick={() => setCurrentPage('debts')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'debts' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              💸 Daftar Hutang ({debts.length})
+            </button>
+
+            <button 
+              onClick={() => setCurrentPageimport React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  signInWithPopup,
+  GoogleAuthProvider,
+  onAuthStateChanged, 
+  signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  updateDoc,
+  collection, 
+  onSnapshot, 
+  addDoc, 
+  deleteDoc, 
+  query 
+} from 'firebase/firestore';
+
+// Safe retrieval of Firebase config from environment variables or mock fallback
+let firebaseConfig = null;
+if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+  try {
+    firebaseConfig = JSON.parse(__firebase_config);
+  } catch (e) {
+    console.error("Failed to parse firebase config", e);
+  }
+}
+
+// Fallback mock database configuration if Firebase is not active
+const useRealFirebase = !!firebaseConfig;
+let db = null;
+let auth = null;
+let appId = 'cicilin-default';
+
+if (useRealFirebase) {
+  try {
+    const app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+    appId = typeof __app_id !== 'undefined' ? __app_id : 'cicilin-default';
+  } catch (error) {
+    console.error("Firebase initialization failed:", error);
+  }
+}
+
+const INITIAL_DEBTS_MOCK = [
+  {
+    id: "mock-1",
+    name: "Shopee PayLater",
+    category: "PayLater",
+    totalAmount: 2400000,
+    remainingAmount: 1600000,
+    monthlyInstallment: 400000,
+    dueDate: 5, // Day of month
+    tenor: 6, // months
+    currentInstallment: 2,
+    notes: "Cicilan Handphone Baru",
+    status: "Unpaid"
+  },
+  {
+    id: "mock-2",
+    name: "Kredivo (Beli Laptop)",
+    category: "Cicilan",
+    totalAmount: 12000000,
+    remainingAmount: 9000000,
+    monthlyInstallment: 1000000,
+    dueDate: 15,
+    tenor: 12,
+    currentInstallment: 3,
+    notes: "Laptop kerja upgrade",
+    status: "Paid"
+  },
+  {
+    id: "mock-3",
+    name: "Kredit Honda Vario",
+    category: "Kredit Motor",
+    totalAmount: 22000000,
+    remainingAmount: 16500000,
+    monthlyInstallment: 1100000,
+    dueDate: 20,
+    tenor: 20,
+    currentInstallment: 5,
+    notes: "Kredit motor harian bensin irit",
+    status: "Unpaid"
+  },
+  {
+    id: "mock-4",
+    name: "Hutang ke Andi",
+    category: "Hutang Teman",
+    totalAmount: 500000,
+    remainingAmount: 200000,
+    monthlyInstallment: 100000,
+    dueDate: 28,
+    tenor: 5,
+    currentInstallment: 3,
+    notes: "Pinjaman darurat kondangan",
+    status: "Unpaid"
+  }
+];
+
+const CATEGORIES = {
+  "Cicilan": { icon: "💳", color: "bg-blue-50 text-blue-600 border-blue-200" },
+  "PayLater": { icon: "⚡", color: "bg-yellow-50 text-yellow-600 border-yellow-200" },
+  "Hutang Teman": { icon: "🤝", color: "bg-green-50 text-green-600 border-green-200" },
+  "Kredit Motor": { icon: "🛵", color: "bg-red-50 text-red-600 border-red-200" },
+  "Kartu Kredit": { icon: "🏦", color: "bg-purple-50 text-purple-600 border-purple-200" },
+  "Lainnya": { icon: "📦", color: "bg-gray-50 text-gray-600 border-gray-200" }
+};
+
+const formatIDR = (num) => {
+  if (num === undefined || num === null) return "Rp 0";
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0
+  }).format(num);
+};
+
+export default function App() {
+  const [currentPage, setCurrentPage] = useState('landing'); // landing, auth, dashboard, debts, add-debt, detail, reminders, insights, report, ai-chat, account, premium
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [debts, setDebts] = useState(INITIAL_DEBTS_MOCK);
+  const [selectedDebt, setSelectedDebt] = useState(null);
+  const [isPremium, setIsPremium] = useState(false);
+  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('Semua');
+  const [showPremiumModal, setShowPremiumModal] = useState(false);
+
+  // Form State for Add Debt
+  const [formData, setFormData] = useState({
+    name: '',
+    category: 'Cicilan',
+    totalAmount: '',
+    monthlyInstallment: '',
+    dueDate: '5',
+    tenor: '12',
+    notes: '',
+    status: 'Unpaid'
+  });
+
+  // Chatbot Assistant State
+  const [chatInput, setChatInput] = useState('');
+  const [chatMessages, setChatMessages] = useState([
+    { role: 'assistant', text: 'Halo! Saya asisten AI Cicil.in. Ada yang bisa saya bantu untuk merencanakan pelunasan hutangmu hari ini?' }
+  ]);
+  const [isChatLoading, setIsChatLoading] = useState(false);
+
+  useEffect(() => {
+    if (!useRealFirebase) {
+      setAuthLoading(false);
+      return;
+    }
+
+    const initAuthAndSync = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Auth initialization failed, reverting to mock mode", e);
+      }
+    };
+
+    initAuthAndSync();
+
+    const unsubscribe = onAuthStateChanged(auth, (authUser) => {
+      if (authUser) {
+        setUser({
+          uid: authUser.uid,
+          displayName: authUser.displayName || 'Sobat Cicil',
+          email: authUser.email || 'anonymous@cicil.in',
+          photoURL: authUser.photoURL || null
+        });
+      } else {
+        setUser(null);
+      }
+      setAuthLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!useRealFirebase || !user) {
+      return;
+    }
+
+    // Path structure rule 1: /artifacts/{appId}/users/{userId}/{collectionName}
+    const debtsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'user_debts');
+    
+    const unsubscribe = onSnapshot(debtsRef, (snapshot) => {
+      const dbDebts = [];
+      snapshot.forEach((doc) => {
+        dbDebts.push({ id: doc.id, ...doc.data() });
+      });
+      if (dbDebts.length > 0) {
+        setDebts(dbDebts);
+      }
+    }, (error) => {
+      console.error("Error loading user debts from Firestore:", error);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const handleAddDebtSubmit = async (e) => {
+    e.preventDefault();
+    const cleanTotal = parseInt(formData.totalAmount.replace(/\D/g, '')) || 0;
+    const cleanInstallment = parseInt(formData.monthlyInstallment.replace(/\D/g, '')) || 0;
+
+    const newDebt = {
+      name: formData.name,
+      category: formData.category,
+      totalAmount: cleanTotal,
+      remainingAmount: cleanTotal,
+      monthlyInstallment: cleanInstallment,
+      dueDate: parseInt(formData.dueDate),
+      tenor: parseInt(formData.tenor),
+      currentInstallment: 1,
+      notes: formData.notes,
+      status: 'Unpaid'
+    };
+
+    if (!isPremium && debts.length >= 5) {
+      setShowPremiumModal(true);
+      return;
+    }
+
+    if (useRealFirebase && user) {
+      try {
+        const debtsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'user_debts');
+        await addDoc(debtsRef, newDebt);
+      } catch (err) {
+        console.error("Error storing to Firestore:", err);
+      }
+    } else {
+      // Local state fallback
+      setDebts([...debts, { id: 'local-' + Date.now(), ...newDebt }]);
+    }
+
+    // Reset Form
+    setFormData({
+      name: '',
+      category: 'Cicilan',
+      totalAmount: '',
+      monthlyInstallment: '',
+      dueDate: '5',
+      tenor: '12',
+      notes: '',
+      status: 'Unpaid'
+    });
+    setCurrentPage('debts');
+  };
+
+  const handleUpdatePayment = async (debtId, amountPaid) => {
+    const matchedDebt = debts.find(d => d.id === debtId);
+    if (!matchedDebt) return;
+
+    const updatedRemaining = Math.max(0, matchedDebt.remainingAmount - amountPaid);
+    const updatedInstallment = matchedDebt.currentInstallment + 1;
+    const isFinished = updatedRemaining === 0;
+
+    if (useRealFirebase && user) {
+      try {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'user_debts', debtId);
+        await updateDoc(docRef, {
+          remainingAmount: updatedRemaining,
+          currentInstallment: updatedInstallment,
+          status: isFinished ? 'Paid' : 'Unpaid'
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    } else {
+      setDebts(debts.map(d => d.id === debtId ? {
+        ...d,
+        remainingAmount: updatedRemaining,
+        currentInstallment: updatedInstallment,
+        status: isFinished ? 'Paid' : 'Unpaid'
+      } : d));
+    }
+  };
+
+  const handleDeleteDebt = async (debtId) => {
+    if (useRealFirebase && user) {
+      try {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'user_debts', debtId);
+        await deleteDoc(docRef);
+      } catch (e) {
+        console.error(e);
+      }
+    } else {
+      setDebts(debts.filter(d => d.id !== debtId));
+    }
+    setCurrentPage('debts');
+  };
+
+  const handleGoogleLogin = async () => {
+    if (!useRealFirebase) {
+      // Mock log-in
+      setUser({
+        uid: 'mock-google-uid',
+        displayName: 'Rizky Pratama',
+        email: 'rizky@gmail.com',
+        photoURL: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150'
+      });
+      setCurrentPage('dashboard');
+      return;
+    }
+
+    try {
+      const provider = new GoogleAuthProvider();
+      const result = await signInWithPopup(auth, provider);
+      if (result.user) {
+        setUser({
+          uid: result.user.uid,
+          displayName: result.user.displayName,
+          email: result.user.email,
+          photoURL: result.user.photoURL
+        });
+        setCurrentPage('dashboard');
+      }
+    } catch (e) {
+      console.error("Google Auth failed", e);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (useRealFirebase) {
+      await signOut(auth);
+    }
+    setUser(null);
+    setCurrentPage('landing');
+  };
+
+  const handleAskAI = async () => {
+    if (!chatInput.trim()) return;
+    const userMessageText = chatInput;
+    setChatMessages(prev => [...prev, { role: 'user', text: userMessageText }]);
+    setChatInput('');
+    setIsChatLoading(true);
+
+    // Prepare context summarizing user's debts
+    const debtSummary = debts.map(d => `${d.name} (${d.category}): Sisa ${formatIDR(d.remainingAmount)} dari total ${formatIDR(d.totalAmount)}, cicilan ${formatIDR(d.monthlyInstallment)}/bulan, jatuh tempo tanggal ${d.dueDate}`).join('\n');
+
+    const promptText = `
+      Anda adalah "Cicil.in AI", asisten perencanaan finansial dan pelunasan hutang terpercaya di Indonesia.
+      Berikut adalah status hutang/cicilan user saat ini:
+      ${debtSummary}
+
+      Berikan rekomendasi praktis, taktis, dan ramah tentang pertanyaan atau keluhan berikut:
+      "${userMessageText}"
+
+      Aturan:
+      - Berbahasa Indonesia yang sopan, solutif, dan optimis ala milenial/Gen Z.
+      - Berikan tips praktis menggunakan metode Snowball (prioritaskan hutang kecil) atau Avalanche (prioritaskan bunga tinggi/penting).
+      - Jawab dengan ringkas (maksimum 2 paragraf).
+    `;
+
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: promptText }] }],
+          systemInstruction: {
+            parts: [{ text: "Anda adalah asisten AI dari Cicil.in yang ramah dan ahli dalam mengelola utang pribadi di Indonesia." }]
+          }
+        })
+      });
+
+      const result = await response.json();
+      const aiResponseText = result.candidates?.[0]?.content?.parts?.[0]?.text || "Maaf, sistem AI sedang sibuk. Prioritaskan melunasi cicilan dengan bunga paling tinggi dan jatuh tempo terdekat terlebih dahulu!";
+      
+      setChatMessages(prev => [...prev, { role: 'assistant', text: aiResponseText }]);
+    } catch (err) {
+      console.error("AI Error:", err);
+      setChatMessages(prev => [...prev, { role: 'assistant', text: "Mohon maaf, koneksi asisten AI sedang terhambat. Tips instan: Pastikan cicilan konsumtif bulananmu tidak melebihi 30% dari total pendapatan bulanan!" }]);
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
+
+  // Financial computations
+  const totalDebtActive = debts.reduce((sum, d) => sum + d.remainingAmount, 0);
+  const totalDebtInitial = debts.reduce((sum, d) => sum + d.totalAmount, 0);
+  const totalMonthlyInstallment = debts.reduce((sum, d) => sum + d.monthlyInstallment, 0);
+  const paidAmount = totalDebtInitial - totalDebtActive;
+  const payoffProgressPercent = totalDebtInitial > 0 ? Math.round((paidAmount / totalDebtInitial) * 100) : 100;
+
+  // Let's assume a dummy monthly income of Rp 10.000.000 for financial health calculation
+  const monthlyIncome = 10000000;
+  const debtRatio = Math.round((totalMonthlyInstallment / monthlyIncome) * 100);
+  
+  // Calculate health score: start from 100, deduct points based on debt ratio
+  let healthScore = 100 - Math.min(50, Math.round(debtRatio * 0.8));
+  if (debts.length > 5) healthScore -= 10;
+  healthScore = Math.max(10, healthScore);
+
+  let healthStatus = "Sangat Sehat";
+  let healthColor = "text-green-600 bg-green-50";
+  if (debtRatio > 35 && debtRatio <= 50) {
+    healthStatus = "Waspada / Riskan";
+    healthColor = "text-yellow-600 bg-yellow-50";
+  } else if (debtRatio > 50) {
+    healthStatus = "Bahaya / Over-budget";
+    healthColor = "text-red-600 bg-red-50";
+  }
+
+  // Filter & Search Debts
+  const filteredDebts = debts.filter(d => {
+    const matchesSearch = d.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+                          d.notes.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesCategory = selectedCategory === 'Semua' || d.category === selectedCategory;
+    return matchesSearch && matchesCategory;
+  });
+
+  return (
+    <div className={`min-h-screen font-sans bg-slate-50 text-slate-900 flex flex-col transition-colors duration-300 ${isDarkMode ? 'dark bg-slate-900 text-white' : ''}`}>
+      
+      {}
+      {/* TOP HEADER */}
+      <header className="sticky top-0 z-40 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 py-3 px-4 md:px-8 flex items-center justify-between">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={() => setCurrentPage('landing')}>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#6C4DFF] to-[#7B61FF] flex items-center justify-center shadow-lg shadow-indigo-200 dark:shadow-none">
+            <span className="text-white font-bold text-xl">C.i</span>
+          </div>
+          <div>
+            <h1 className="font-bold text-lg leading-tight bg-gradient-to-r from-[#6C4DFF] to-[#7B61FF] bg-clip-text text-transparent">Cicil.in</h1>
+            <p className="text-[10px] text-slate-400 font-medium tracking-wide">KELOLA HUTANG TENANG</p>
+          </div>
+        </div>
+
+        {/* Global Action Tools */}
+        <div className="flex items-center gap-3">
+          <button 
+            onClick={() => setIsDarkMode(!isDarkMode)}
+            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition"
+            title="Ubah Tema"
+          >
+            {isDarkMode ? '☀️' : '🌙'}
+          </button>
+
+          {user && (
+            <div className="hidden md:flex items-center gap-2 bg-slate-50 dark:bg-slate-800 p-1.5 pr-4 rounded-xl border border-slate-100 dark:border-slate-700">
+              {user.photoURL ? (
+                <img src={user.photoURL} alt="Avatar" className="w-8 h-8 rounded-lg object-cover" />
+              ) : (
+                <div className="w-8 h-8 rounded-lg bg-indigo-500 text-white flex items-center justify-center font-bold text-sm">
+                  {user.displayName.substring(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="text-left">
+                <p className="text-xs font-semibold leading-tight">{user.displayName}</p>
+                <p className="text-[10px] text-slate-400">{isPremium ? '💎 Premium User' : 'Free Tier'}</p>
+              </div>
+            </div>
+          )}
+
+          {!user && currentPage !== 'auth' && (
+            <button 
+              onClick={() => setCurrentPage('auth')} 
+              className="px-4 py-2 bg-gradient-to-r from-[#6C4DFF] to-[#7B61FF] text-white rounded-xl text-sm font-semibold hover:opacity-90 transition shadow-md shadow-indigo-100"
+            >
+              Masuk
+            </button>
+          )}
+
+          {user && (
+            <button 
+              onClick={handleLogout}
+              className="hidden md:block px-3 py-1.5 border border-red-200 text-red-500 rounded-xl text-xs font-semibold hover:bg-red-50 transition"
+            >
+              Keluar
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* MAIN CONTAINER LAYOUT */}
+      <div className="flex-1 flex flex-col md:flex-row">
+        
+        {}
+        {/* SIDEBAR FOR DESKTOP (Only shown when not on Landing page and authenticated) */}
+        {user && currentPage !== 'landing' && (
+          <aside className="hidden md:flex flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-100 dark:border-slate-800 p-6 gap-2">
+            <div className="text-xs font-bold text-slate-400 tracking-wider mb-2">MENU UTAMA</div>
+            
+            <button 
+              onClick={() => setCurrentPage('dashboard')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'dashboard' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              📊 Ringkasan Finansial
+            </button>
+            
+            <button 
+              onClick={() => setCurrentPage('debts')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'debts' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              💸 Daftar Hutang ({debts.length})
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('reminders')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'reminders' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              🔔 Pengingat Tagihan
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('insights')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'insights' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              💡 Analisis & Rekomendasi
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('report')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'report' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              📋 Laporan Bulanan
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('ai-chat')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'ai-chat' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40 border border-indigo-100' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              ✨ Tanya AI Asisten
+            </button>
+
+            <div className="border-t border-slate-100 dark:border-slate-800 my-4"></div>
+
+            <div ('reminders')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'reminders' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              🔔 Pengingat Tagihan
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('insights')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'insights' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              💡 Analisis & Rekomendasi
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('report')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'report' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              📋 Laporan Bulanan
+            </button>
+
+            <button 
+              onClick={() => setCurrentPage('ai-chat')}
+              className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition ${currentPage === 'ai-chat' ? 'bg-indigo-50/80 text-[#6C4DFF] dark:bg-indigo-950/40 border border-indigo-100' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+            >
+              ✨ Tanya AI Asisten
+            </button>
+
+            <div className="border-t border-slate-100 dark:border-slate-800 my-4"></div>
+
+            <div 
